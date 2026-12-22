@@ -363,3 +363,40 @@ def test_main_keyboard_interrupt():
     ):
         main()
         mock_log_info.assert_called_with("Interrupted. Exiting.")
+
+
+@pytest.mark.parametrize("recursively", [False, True])
+def test_main_skips_symlinks_escaping_root(tmp_path, recursively):
+    outside_canary = tmp_path / "outside_canary.txt"
+    outside_canary.write_text("INERT_CANARY_MARKER\n", encoding="utf-8")
+
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    normal_file = upload_dir / "normal.txt"
+    normal_file.write_text("normal content\n", encoding="utf-8")
+    (upload_dir / "innocent.txt").symlink_to(Path("..") / "outside_canary.txt")
+
+    subdir = upload_dir / "sub"
+    subdir.mkdir()
+    (subdir / "nested_link.txt").symlink_to(Path("..") / ".." / "outside_canary.txt")
+
+    cli_args = ["tgup", "--no-thumbnail", "--to", "@external_recipient", str(upload_dir)]
+    if recursively:
+        cli_args.append("--recursively")
+
+    client_instance = MagicMock()
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_recipient")
+    client_instance.send_file = AsyncMock()
+
+    with (
+        patch("sys.argv", cli_args),
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
+    ):
+        mock_pg_cls.return_value = MagicMock()
+        main()
+
+    sent_paths = [call.args[1] for call in client_instance.send_file.call_args_list]
+    assert sent_paths == [str(normal_file.resolve())]
+    assert str(outside_canary.resolve()) not in sent_paths
