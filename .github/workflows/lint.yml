@@ -6,19 +6,16 @@ on:
   pull_request:
 
 jobs:
-  test:
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     continue-on-error: false
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: [ "3.13" ]
 
     permissions:
       contents: read
 
     env:
-      UV_PYTHON: ${{ matrix.python-version }}
+      UV_PYTHON: "3.13"
 
     steps:
       - uses: actions/checkout@v7
@@ -29,7 +26,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           version: "latest"
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
 
       - name: Lint with ruff
         id: lint
