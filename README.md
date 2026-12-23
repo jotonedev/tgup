@@ -48,6 +48,15 @@ tgup --to <chat_id> dir1/ file1
 tgup --to <user_username> dir1/ file1
 ```
 
+To control concurrent file uploads (default is up to 4 files concurrently, capped by available upload blocks):
+```bash
+tgup --concurrency 4 dir1/
+```
+Note: Concurrent mode (`--concurrency > 1`) does not guarantee destination chat message order across files. If message order matters, use `--concurrency 1` for strict sequential uploads:
+```bash
+tgup --concurrency 1 dir1/
+```
+
 To see all the options, run: `tgup --help`
 
 ## Acknowledgements

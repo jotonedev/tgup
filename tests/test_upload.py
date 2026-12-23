@@ -1,8 +1,11 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tgup.progress_bar import ProgressPositionPool
+from tgup.telegram_upload_client import TelegramUploadClient
 from tgup.upload import main, run, upload_file
 
 
@@ -400,3 +403,402 @@ def test_main_skips_symlinks_escaping_root(tmp_path, recursively):
     sent_paths = [call.args[1] for call in client_instance.send_file.call_args_list]
     assert sent_paths == [str(normal_file.resolve())]
     assert str(outside_canary.resolve()) not in sent_paths
+
+
+@pytest.mark.asyncio
+async def test_upload_file_closes_bar_and_releases_position_on_error(tmp_path):
+    test_file = tmp_path / "failing.txt"
+    test_file.write_bytes(b"payload")
+
+    client = MagicMock()
+    client.send_file = AsyncMock(side_effect=ValueError("File too big"))
+    pool = ProgressPositionPool(2)
+
+    with patch("tgup.upload.DownloadProgressBar") as mock_pg_cls:
+        mock_pg = MagicMock()
+        mock_pg_cls.return_value = mock_pg
+
+        with pytest.raises(ValueError, match="File too big"):
+            await upload_file(test_file, client, "me", position_pool=pool)
+
+        mock_pg_cls.assert_called_once()
+        _, kwargs = mock_pg_cls.call_args
+        assert kwargs["position"] == 0
+        mock_pg.close.assert_called_once()
+        assert pool.in_use_count == 0
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_bounded_concurrency(tmp_path):
+    files = []
+    for i in range(10):
+        f = tmp_path / f"file_{i}.txt"
+        f.write_bytes(b"hello")
+        files.append(f)
+
+    active = 0
+    peak_active = 0
+    uploaded = []
+
+    async def fake_send_file(to_chat, path, **kwargs):
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await asyncio.sleep(0.02)
+        uploaded.append(path)
+        active -= 1
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 8
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=fake_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
+    ):
+        mock_pg_cls.return_value = MagicMock()
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+            max_concurrent_uploads=3,
+        )
+
+    assert len(uploaded) == 10
+    assert peak_active == 3
+
+
+@pytest.mark.asyncio
+async def test_run_sequential_mode_with_concurrency_one(tmp_path):
+    for i in range(4):
+        (tmp_path / f"seq_{i}.txt").write_bytes(b"hello")
+
+    active = 0
+    peak_active = 0
+
+    async def fake_send_file(to_chat, path, **kwargs):
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 8
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=fake_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
+    ):
+        mock_pg_cls.return_value = MagicMock()
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+            max_concurrent_uploads=1,
+        )
+
+    assert peak_active == 1
+    assert mock_pg_cls.call_count == 4
+    for call in mock_pg_cls.call_args_list:
+        assert "position" not in call.kwargs
+
+
+@pytest.mark.asyncio
+async def test_run_default_concurrency_capped_by_parallel_upload_blocks(tmp_path):
+    for i in range(6):
+        (tmp_path / f"cap_{i}.txt").write_bytes(b"hello")
+
+    active = 0
+    peak_active = 0
+
+    async def fake_send_file(to_chat, path, **kwargs):
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 2
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=fake_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
+    ):
+        mock_pg_cls.return_value = MagicMock()
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+        )
+
+    assert peak_active == 2
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_assigns_unique_positions_and_recycles(tmp_path):
+    for i in range(8):
+        (tmp_path / f"pos_{i}.txt").write_bytes(b"hello")
+
+    active_positions: set[int] = set()
+    observed_positions: list[int] = []
+    bars: list[MagicMock] = []
+    overlap_detected = False
+
+    def make_bar(**kwargs):
+        nonlocal overlap_detected
+        pos = kwargs["position"]
+        if pos in active_positions:
+            overlap_detected = True
+        active_positions.add(pos)
+        observed_positions.append(pos)
+
+        bar = MagicMock()
+
+        def close_bar():
+            active_positions.discard(pos)
+
+        bar.close.side_effect = close_bar
+        bars.append(bar)
+        return bar
+
+    async def fake_send_file(to_chat, path, **kwargs):
+        await asyncio.sleep(0.015)
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 4
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=fake_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar", side_effect=make_bar),
+    ):
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+            max_concurrent_uploads=3,
+        )
+
+    assert not overlap_detected
+    assert len(observed_positions) == 8
+    assert set(observed_positions) <= {0, 1, 2}
+    assert active_positions == set()
+    assert all(bar.close.call_count == 1 for bar in bars)
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_value_error_isolation_and_slot_release(tmp_path):
+    for i in range(6):
+        (tmp_path / f"item_{i}.txt").write_bytes(b"data")
+
+    succeeded = []
+    bars: list[MagicMock] = []
+
+    def make_bar(**kwargs):
+        bar = MagicMock()
+        bars.append(bar)
+        return bar
+
+    async def fake_send_file(to_chat, path, **kwargs):
+        await asyncio.sleep(0.01)
+        if Path(path).name == "item_2.txt":
+            raise ValueError("File too big")
+        succeeded.append(Path(path).name)
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 4
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=fake_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar", side_effect=make_bar),
+        patch("tgup.upload.log.error") as mock_log_error,
+    ):
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+            max_concurrent_uploads=3,
+        )
+
+    assert len(succeeded) == 5
+    assert "item_2.txt" not in succeeded
+    mock_log_error.assert_called_once_with("File too big")
+    assert len(bars) == 6
+    assert all(bar.close.call_count == 1 for bar in bars)
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_cancellation_closes_bars_and_releases_slots(tmp_path):
+    for i in range(6):
+        (tmp_path / f"cancel_{i}.txt").write_bytes(b"data")
+
+    started = asyncio.Event()
+    started_count = 0
+    bars: list[MagicMock] = []
+    pools: list[ProgressPositionPool] = []
+
+    real_pool_cls = ProgressPositionPool
+
+    def capture_pool(size: int) -> ProgressPositionPool:
+        pool = real_pool_cls(size)
+        pools.append(pool)
+        return pool
+
+    def make_bar(**kwargs):
+        bar = MagicMock()
+        bars.append(bar)
+        return bar
+
+    async def slow_send_file(to_chat, path, **kwargs):
+        nonlocal started_count
+        started_count += 1
+        if started_count >= 3:
+            started.set()
+        await asyncio.sleep(10)
+
+    client_instance = MagicMock()
+    client_instance.parallel_upload_blocks = 4
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
+    client_instance.send_file = AsyncMock(side_effect=slow_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client_instance),
+        patch("tgup.upload.DownloadProgressBar", side_effect=make_bar),
+        patch("tgup.upload.ProgressPositionPool", side_effect=capture_pool),
+    ):
+        run_task = asyncio.create_task(
+            run(
+                nodes=[tmp_path],
+                recursively=False,
+                no_thumbnail=True,
+                thumbnail_file=None,
+                to="me",
+                max_concurrent_uploads=3,
+            )
+        )
+        await started.wait()
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+    assert len(bars) == 3
+    assert all(bar.close.call_count == 1 for bar in bars)
+    assert len(pools) == 1
+    assert pools[0].in_use_count == 0
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--concurrency", "1"),
+        ("--concurrency", "4"),
+        ("--max-concurrent", "2"),
+    ],
+)
+def test_main_cli_concurrency_args(flag, value):
+    with (
+        patch("sys.argv", ["tgup", "file.mp4", flag, value]),
+        patch("tgup.upload.asyncio.run") as mock_async_run,
+        patch("tgup.upload.setup_logging"),
+        patch("tgup.upload.run") as mock_run,
+    ):
+        mock_async_run.side_effect = lambda coro: coro.close()
+        main()
+
+        mock_run.assert_called_once_with(
+            ["file.mp4"],
+            False,
+            False,
+            None,
+            "me",
+            max_concurrent_uploads=int(value),
+        )
+
+
+@pytest.mark.parametrize("bad_value", ["0", "-1", "abc"])
+def test_main_cli_invalid_concurrency(bad_value):
+    with (
+        patch("sys.argv", ["tgup", "file.mp4", "--concurrency", bad_value]),
+        pytest.raises(SystemExit),
+    ):
+        main()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_share_client_upload_slot_limit(tmp_path):
+    for i in range(8):
+        (tmp_path / f"shared_{i}.bin").write_bytes(b"x" * 1024)
+
+    client = TelegramUploadClient.__new__(TelegramUploadClient)
+    client.reconnecting_lock = asyncio.Lock()
+    client._max_parallel_upload_blocks = 4
+    client.parallel_upload_blocks = 4
+    client._upload_slot_condition = asyncio.Condition()
+    client._in_flight_uploads = 0
+    client._consecutive_upload_successes = 0
+    client._concurrency_decreased_for_outage = False
+    client.login_interactive = AsyncMock()
+    client.get_input_entity = AsyncMock(return_value="resolved_chat")
+
+    peak_slots = 0
+
+    async def simulated_send_file(to_chat, path, **kwargs):
+        nonlocal peak_slots
+
+        # Each file sends 2 chunks through the shared client upload slot limiter
+        async def send_chunk():
+            nonlocal peak_slots
+            await client._acquire_upload_slot()
+            try:
+                peak_slots = max(peak_slots, client._in_flight_uploads)
+                assert client._in_flight_uploads <= client.parallel_upload_blocks
+                await asyncio.sleep(0.015)
+            finally:
+                await client._release_upload_slot()
+
+        await asyncio.gather(send_chunk(), send_chunk())
+
+    client.send_file = AsyncMock(side_effect=simulated_send_file)
+
+    with (
+        patch("tgup.upload.TgupClient", return_value=client),
+        patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
+    ):
+        mock_pg_cls.return_value = MagicMock()
+        await run(
+            nodes=[tmp_path],
+            recursively=False,
+            no_thumbnail=True,
+            thumbnail_file=None,
+            to="me",
+            max_concurrent_uploads=4,
+        )
+
+    assert peak_slots == 4
+    assert client._in_flight_uploads == 0
