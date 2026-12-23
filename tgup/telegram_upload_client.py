@@ -38,7 +38,12 @@ class TelegramUploadClient(TelegramClient):
 
     def __init__(self, *args, **kwargs):
         self.reconnecting_lock = asyncio.Lock()
-        self.upload_semaphore = asyncio.Semaphore(self.parallel_upload_blocks)
+        self._max_parallel_upload_blocks = max(1, self.parallel_upload_blocks or 1)
+        self.parallel_upload_blocks = self._max_parallel_upload_blocks
+        self._upload_slot_condition = asyncio.Condition()
+        self._in_flight_uploads = 0
+        self._consecutive_upload_successes = 0
+        self._concurrency_decreased_for_outage = False
         super().__init__(*args, **kwargs)
 
     async def get_maximum_file_size(self) -> int:
@@ -244,18 +249,22 @@ class TelegramUploadClient(TelegramClient):
                     )
                 else:
                     request = functions.upload.SaveFilePartRequest(file_id, part_index, part)
-                await self.upload_semaphore.acquire()
-                task = self.loop.create_task(
-                    self._send_file_part_task(
-                        request,
-                        part_index,
-                        part_count,
-                        pos,
-                        file_size,
-                        progress_callback,
-                    ),
-                    name=f"telegram-upload-file-{part_index}",
-                )
+                await self._acquire_upload_slot()
+                try:
+                    task = self.loop.create_task(
+                        self._send_file_part_task(
+                            request,
+                            part_index,
+                            part_count,
+                            pos,
+                            file_size,
+                            progress_callback,
+                        ),
+                        name=f"telegram-upload-file-{part_index}",
+                    )
+                except Exception:
+                    await self._release_upload_slot()
+                    raise
                 tasks.append(task)
             # Wait for all tasks to finish
             if tasks:
@@ -270,11 +279,33 @@ class TelegramUploadClient(TelegramClient):
                 file_id, part_count, file_name, md5=hash_md5, size=file_size
             )
 
+    async def _acquire_upload_slot(self) -> None:
+        async with self._upload_slot_condition:
+            await self._upload_slot_condition.wait_for(
+                lambda: self._in_flight_uploads < self.parallel_upload_blocks
+            )
+            self._in_flight_uploads += 1
+
+    async def _release_upload_slot(self) -> None:
+        async with self._upload_slot_condition:
+            self._in_flight_uploads = max(0, self._in_flight_uploads - 1)
+            self._upload_slot_condition.notify_all()
+
+    async def _record_upload_success(self) -> None:
+        if self.parallel_upload_blocks >= self._max_parallel_upload_blocks:
+            return
+        self._consecutive_upload_successes += 1
+        if self._consecutive_upload_successes >= self.parallel_upload_blocks:
+            self.parallel_upload_blocks += 1
+            self._consecutive_upload_successes = 0
+            async with self._upload_slot_condition:
+                self._upload_slot_condition.notify_all()
+
     async def _send_file_part_task(self, *args, **kwargs):
         try:
             await self._send_file_part(*args, **kwargs)
         finally:
-            self.upload_semaphore.release()
+            await self._release_upload_slot()
 
     async def _send_file_part(
         self,
@@ -328,6 +359,7 @@ class TelegramUploadClient(TelegramClient):
                 retry + 1,
             )
         elif result:
+            await self._record_upload_success()
             self._log[__name__].debug("Uploaded %d/%d", part_index + 1, part_count)
             if progress_callback:
                 await asyncio.to_thread(progress_callback, pos, file_size)
@@ -336,12 +368,12 @@ class TelegramUploadClient(TelegramClient):
 
     def decrease_upload_semaphore(self):
         """
-        Decreases the upload semaphore by one. This method is used to reduce the number of parallel uploads.
+        Decreases the upload concurrency limit by one. This method is used to reduce the number of parallel uploads.
         :return:
         """
+        self._consecutive_upload_successes = 0
         if self.parallel_upload_blocks > 1:
             self.parallel_upload_blocks -= 1
-            self.loop.create_task(self.upload_semaphore.acquire())
 
     async def reconnect(self):
         """
@@ -349,23 +381,25 @@ class TelegramUploadClient(TelegramClient):
 
         :return: None
         """
-        await self.reconnecting_lock.acquire()
-        if self.is_connected():
-            # Reconnected in another task
-            self.reconnecting_lock.release()
-            return
-        self.decrease_upload_semaphore()
-        try:
-            log.info("Reconnecting to Telegram servers...")
-            await asyncio.wait_for(self.connect(), RECONNECT_TIMEOUT)
-            log.info("Reconnected to Telegram servers.")
-        except InvalidBufferError as e:
-            log.error(
-                "InvalidBufferError connecting to Telegram servers.",
-                exc_info=e,
-                stack_info=True,
-            )
-        except TimeoutError as e:
-            log.error("Timeout connecting to Telegram servers.", exc_info=e, stack_info=True)
-        finally:
-            self.reconnecting_lock.release()
+        async with self.reconnecting_lock:
+            if self.is_connected():
+                # Reconnected in another task
+                self._concurrency_decreased_for_outage = False
+                return
+            if not self._concurrency_decreased_for_outage:
+                self.decrease_upload_semaphore()
+                self._concurrency_decreased_for_outage = True
+            try:
+                log.info("Reconnecting to Telegram servers...")
+                await asyncio.wait_for(self.connect(), RECONNECT_TIMEOUT)
+                log.info("Reconnected to Telegram servers.")
+                if self.is_connected():
+                    self._concurrency_decreased_for_outage = False
+            except InvalidBufferError as e:
+                log.error(
+                    "InvalidBufferError connecting to Telegram servers.",
+                    exc_info=e,
+                    stack_info=True,
+                )
+            except TimeoutError as e:
+                log.error("Timeout connecting to Telegram servers.", exc_info=e, stack_info=True)

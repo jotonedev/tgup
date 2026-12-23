@@ -16,8 +16,70 @@ permissions:
   contents: read
 
 jobs:
+  verify-version:
+    name: Verify package version
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    env:
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pyproject.toml version matches release tag
+        run: |
+          python3 - <<'EOF'
+          import os
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+
+          version = data.get("project", {}).get("version")
+          if not isinstance(version, str) or not version.strip():
+              print("Error: project.version is missing or empty in pyproject.toml.", file=sys.stderr)
+              sys.exit(1)
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+
+          if ref_type == "tag":
+              expected_tag = f"v{version}"
+              if ref_name != expected_tag:
+                  print(
+                      f"Error: Tag '{ref_name}' does not match pyproject.toml version '{version}' "
+                      f"(expected '{expected_tag}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Verified tag '{ref_name}' matches pyproject.toml version '{version}'.")
+          else:
+              print(
+                  f"Ref '{ref_name}' is of type '{ref_type}' (not a tag); "
+                  f"validated pyproject.toml version '{version}'."
+              )
+          EOF
+
+  test:
+    name: Run tests
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
+  lint:
+    name: Check linting
+    uses: ./.github/workflows/lint.yml
+    permissions:
+      contents: read
+
   build:
     name: Build the release
+    needs: [verify-version, test, lint]
     runs-on: ubuntu-latest
 
     permissions:

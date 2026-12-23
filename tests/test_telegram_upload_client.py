@@ -253,3 +253,187 @@ async def test_send_file_part_max_retries_exceeded(mock_client):
             file_size=1024,
             retry=MAX_RECONNECT_RETRIES,
         )
+
+
+@pytest.mark.asyncio
+async def test_decrease_upload_semaphore_creates_no_tasks_and_resets_streak(mock_client):
+    mock_client._max_parallel_upload_blocks = 4
+    mock_client.parallel_upload_blocks = 4
+    mock_client._consecutive_upload_successes = 2
+
+    tasks_before = set(asyncio.all_tasks())
+    mock_client.decrease_upload_semaphore()
+    tasks_after = set(asyncio.all_tasks())
+
+    assert tasks_after == tasks_before
+    assert mock_client.parallel_upload_blocks == 3
+    assert mock_client._consecutive_upload_successes == 0
+
+
+@pytest.mark.asyncio
+async def test_reconnect_throttles_once_per_multi_failure_outage(mock_client):
+    mock_client._max_parallel_upload_blocks = 4
+    mock_client.parallel_upload_blocks = 4
+
+    connected = False
+    attempts = 0
+
+    def is_connected():
+        return connected
+
+    async def flaky_connect():
+        nonlocal connected, attempts
+        attempts += 1
+        await asyncio.sleep(0)
+        if attempts == 1:
+            raise TimeoutError("timed out")
+        if attempts == 2:
+            raise InvalidBufferError(b"1234")
+        connected = True
+
+    mock_client.is_connected = MagicMock(side_effect=is_connected)
+    mock_client.connect = AsyncMock(side_effect=flaky_connect)
+
+    # Four concurrent tasks hit reconnect during a single outage with 2 failed attempts
+    await asyncio.gather(*(mock_client.reconnect() for _ in range(4)))
+
+    assert attempts == 3
+    assert mock_client.parallel_upload_blocks == 3
+    assert mock_client._concurrency_decreased_for_outage is False
+
+    # A subsequent distinct outage can throttle once again
+    connected = False
+    await mock_client.reconnect()
+    assert mock_client.parallel_upload_blocks == 2
+    assert mock_client._concurrency_decreased_for_outage is False
+
+
+@pytest.mark.asyncio
+async def test_additive_concurrency_recovery_and_slot_notification(mock_client):
+    mock_client._max_parallel_upload_blocks = 4
+    mock_client.parallel_upload_blocks = 1
+    mock_client._consecutive_upload_successes = 0
+    mock_client.client_call_mock.return_value = True
+
+    request = MagicMock()
+
+    # Hold the 1 available slot and spawn a waiter to confirm recovery wakes it immediately
+    await mock_client._acquire_upload_slot()
+    waiter = asyncio.create_task(mock_client._acquire_upload_slot())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    # 1 success at concurrency=1 -> recovers to 2 and unblocks waiter
+    await mock_client._send_file_part(request, part_index=0, part_count=10, pos=1, file_size=10)
+    assert mock_client.parallel_upload_blocks == 2
+    assert mock_client._consecutive_upload_successes == 0
+    await asyncio.wait_for(waiter, timeout=1.0)
+    assert mock_client._in_flight_uploads == 2
+
+    # Clean up the 2 acquired slots
+    await mock_client._release_upload_slot()
+    await mock_client._release_upload_slot()
+    assert mock_client._in_flight_uploads == 0
+
+    # 2 successes at concurrency=2 -> recovers to 3
+    await mock_client._send_file_part(request, part_index=1, part_count=10, pos=2, file_size=10)
+    assert mock_client.parallel_upload_blocks == 2
+    assert mock_client._consecutive_upload_successes == 1
+    await mock_client._send_file_part(request, part_index=2, part_count=10, pos=3, file_size=10)
+    assert mock_client.parallel_upload_blocks == 3
+    assert mock_client._consecutive_upload_successes == 0
+
+    # Partial streak reset on decrease_upload_semaphore prevents rapid oscillation
+    await mock_client._send_file_part(request, part_index=3, part_count=10, pos=4, file_size=10)
+    assert mock_client._consecutive_upload_successes == 1
+    mock_client.decrease_upload_semaphore()
+    assert mock_client.parallel_upload_blocks == 2
+    assert mock_client._consecutive_upload_successes == 0
+
+    # Recover 2 -> 3 (2 successes) -> 4 (3 successes), then stay capped at 4
+    for i in range(2 + 3 + 2):
+        await mock_client._send_file_part(
+            request, part_index=i, part_count=10, pos=i + 1, file_size=10
+        )
+    assert mock_client.parallel_upload_blocks == 4
+    assert mock_client._consecutive_upload_successes == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_slot_released_on_cancellation_and_fatal_error(mock_client):
+    mock_client._max_parallel_upload_blocks = 2
+    mock_client.parallel_upload_blocks = 2
+    request = MagicMock()
+
+    # 1) Release on cancellation
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hanging_call(*args, **kwargs):
+        started.set()
+        await never.wait()
+
+    mock_client.client_call_mock.side_effect = hanging_call
+    await mock_client._acquire_upload_slot()
+    task = asyncio.create_task(mock_client._send_file_part_task(request, 0, 1, 1024, 1024, None))
+    await started.wait()
+    assert mock_client._in_flight_uploads == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert mock_client._in_flight_uploads == 0
+
+    # 2) Release on FilePartsInvalidError
+    mock_client.client_call_mock.side_effect = FilePartsInvalidError(None)
+    await mock_client._acquire_upload_slot()
+    assert mock_client._in_flight_uploads == 1
+    with pytest.raises(FilePartsInvalidError):
+        await mock_client._send_file_part_task(request, 0, 1, 1024, 1024, None)
+    assert mock_client._in_flight_uploads == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_file_recovers_full_concurrency_after_outage(mock_client):
+    mock_client._max_parallel_upload_blocks = 4
+    mock_client.parallel_upload_blocks = 4
+    mock_client.get_maximum_file_size = AsyncMock(return_value=50 * 1024 * 1024)
+
+    # Simulate an outage that drops concurrency from 4 to 3
+    connected = False
+
+    async def connect_ok():
+        nonlocal connected
+        connected = True
+
+    mock_client.is_connected = MagicMock(side_effect=lambda: connected)
+    mock_client.connect = AsyncMock(side_effect=connect_ok)
+    await asyncio.gather(*(mock_client.reconnect() for _ in range(4)))
+    assert mock_client.parallel_upload_blocks == 3
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def delayed_call(sender, request, ordered=False):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return True
+
+    mock_client.client_call_mock.side_effect = delayed_call
+
+    file_size = 8 * 512 * 1024  # 8 parts
+    with patch("telethon.helpers._FileStream") as MockStream:
+        mock_stream = MagicMock()
+        mock_stream.file_size = file_size
+        mock_stream.name = "sample.bin"
+        mock_stream.read = AsyncMock(side_effect=lambda size: b"0" * size)
+        MockStream.return_value.__aenter__ = AsyncMock(return_value=mock_stream)
+        MockStream.return_value.__aexit__ = AsyncMock(return_value=None)
+
+        await mock_client.upload_file("sample.bin", part_size_kb=512)
+
+    assert mock_client.parallel_upload_blocks == 4
+    assert mock_client._in_flight_uploads == 0
+    assert max_in_flight == 4
