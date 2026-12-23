@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -175,7 +176,11 @@ async def test_upload_file_success_modes(
 @pytest.mark.asyncio
 async def test_send_file_part_success(mock_client):
     request = MagicMock()
-    progress_callback = MagicMock()
+    expected_thread_id = threading.get_ident()
+    callback_calls = []
+
+    def progress_callback(pos, file_size):
+        callback_calls.append((pos, file_size, threading.get_ident()))
 
     mock_client.client_call_mock.return_value = True
 
@@ -191,6 +196,90 @@ async def test_send_file_part_success(mock_client):
     mock_client.client_call_mock.assert_called_once_with(
         mock_client._sender, request, ordered=False
     )
+    assert callback_calls == [(1024, 2048, expected_thread_id)]
+
+
+@pytest.mark.asyncio
+async def test_send_file_part_does_not_use_to_thread(mock_client):
+    request = MagicMock()
+    progress_callback = MagicMock()
+    mock_client.client_call_mock.return_value = True
+
+    with patch(
+        "tgup.telegram_upload_client.asyncio.to_thread",
+        side_effect=AssertionError("asyncio.to_thread should not be called"),
+    ) as mock_to_thread:
+        await mock_client._send_file_part(
+            request,
+            part_index=0,
+            part_count=2,
+            pos=1024,
+            file_size=2048,
+            progress_callback=progress_callback,
+        )
+
+    mock_to_thread.assert_not_called()
+    progress_callback.assert_called_once_with(1024, 2048)
+
+
+@pytest.mark.asyncio
+async def test_send_file_part_async_progress_callback(mock_client):
+    request = MagicMock()
+    expected_thread_id = threading.get_ident()
+    callback_calls = []
+
+    async def progress_callback(pos, file_size):
+        await asyncio.sleep(0)
+        callback_calls.append((pos, file_size, threading.get_ident()))
+
+    mock_client.client_call_mock.return_value = True
+
+    await mock_client._send_file_part(
+        request,
+        part_index=0,
+        part_count=2,
+        pos=1024,
+        file_size=2048,
+        progress_callback=progress_callback,
+    )
+
+    assert callback_calls == [(1024, 2048, expected_thread_id)]
+
+
+@pytest.mark.asyncio
+async def test_send_file_part_none_progress_callback(mock_client):
+    request = MagicMock()
+    mock_client.client_call_mock.return_value = True
+
+    await mock_client._send_file_part(
+        request,
+        part_index=0,
+        part_count=2,
+        pos=1024,
+        file_size=2048,
+        progress_callback=None,
+    )
+
+    mock_client.client_call_mock.assert_called_once_with(
+        mock_client._sender, request, ordered=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_file_part_task_releases_slot_on_callback_error(mock_client):
+    request = MagicMock()
+    mock_client.client_call_mock.return_value = True
+
+    def failing_callback(pos, file_size):
+        raise ValueError("progress callback failed")
+
+    await mock_client._acquire_upload_slot()
+    assert mock_client._in_flight_uploads == 1
+
+    with pytest.raises(ValueError, match="progress callback failed"):
+        await mock_client._send_file_part_task(request, 0, 1, 1024, 1024, failing_callback)
+
+    assert mock_client._in_flight_uploads == 0
 
 
 @pytest.mark.parametrize(
