@@ -12,19 +12,16 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     continue-on-error: false
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: [ "3.13" ]
 
     permissions:
       contents: read
 
     env:
-      UV_PYTHON: ${{ matrix.python-version }}
+      UV_PYTHON: "3.13"
       UV_LOCKED: "1"
 
     steps:
@@ -36,7 +33,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           version: "0.13.10"
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
 
       - name: Lint with ruff
         id: lint
