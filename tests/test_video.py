@@ -66,105 +66,60 @@ async def test_extract_thumbnail_not_found(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "attached_pic_error,first_frame_error,expected_result",
+    "execute_return,execute_error,expected_result",
     [
-        (None, None, b"attached_pic_bytes"),
-        (FFmpegError("no pic", ["ffmpeg"]), None, b"first_frame_bytes"),
-        (
-            FFmpegError("no pic", ["ffmpeg"]),
-            FFmpegError("corrupt video", ["ffmpeg"]),
-            None,
-        ),
+        (b"first_frame_bytes", None, b"first_frame_bytes"),
+        (b"", None, None),
+        (None, FFmpegError("corrupt video", ["ffmpeg"]), None),
     ],
 )
 @pytest.mark.asyncio
 async def test_extract_thumbnail_scenarios(
-    tmp_path, attached_pic_error, first_frame_error, expected_result
+    tmp_path, execute_return, execute_error, expected_result
 ):
     video_path = tmp_path / "test.mp4"
     video_path.write_bytes(b"dummy_video_content")
 
-    created_temp_paths = []
+    mock_instance = MagicMock()
+    mock_instance.input.return_value = mock_instance
+    mock_instance.output.return_value = mock_instance
+    if execute_error is not None:
+        mock_instance.execute = AsyncMock(side_effect=execute_error)
+    else:
+        mock_instance.execute = AsyncMock(return_value=execute_return)
 
-    def make_ffmpeg_builder(temp_file_bytes):
-        mock_instance = MagicMock()
-        mock_instance.option.return_value = mock_instance
-        mock_instance.input.return_value = mock_instance
-
-        temp_target = []
-
-        def mock_output(path, **kwargs):
-            target = Path(path)
-            temp_target.append(target)
-            created_temp_paths.append(target)
-            return mock_instance
-
-        mock_instance.output.side_effect = mock_output
-
-        async def mock_execute():
-            if temp_target and temp_file_bytes is not None:
-                temp_target[-1].write_bytes(temp_file_bytes)
-
-        mock_instance.execute = AsyncMock(side_effect=mock_execute)
-        return mock_instance
-
-    ffmpeg_instance_1 = make_ffmpeg_builder(b"attached_pic_bytes")
-    if attached_pic_error:
-        ffmpeg_instance_1.execute = AsyncMock(side_effect=attached_pic_error)
-
-    ffmpeg_instance_2 = make_ffmpeg_builder(b"first_frame_bytes")
-    if first_frame_error:
-        ffmpeg_instance_2.execute = AsyncMock(side_effect=first_frame_error)
-
-    with patch("tgup.video.FFmpeg", side_effect=[ffmpeg_instance_1, ffmpeg_instance_2]):
+    with patch("tgup.video.FFmpeg", return_value=mock_instance) as mock_ffmpeg_cls:
         result = await extract_thumbnail(video_path)
 
     assert result == expected_result
-    assert created_temp_paths
-    temp_path = created_temp_paths[0]
-    assert not temp_path.exists()
-
-    ffmpeg_instance_1.option.assert_called_once_with("y")
-    ffmpeg_instance_1.input.assert_called_once_with(video_path)
-    ffmpeg_instance_1.output.assert_called_once_with(
-        temp_path, codec="mjpeg", map="disp:attached_pic"
+    mock_ffmpeg_cls.assert_called_once_with()
+    mock_instance.input.assert_called_once_with(video_path)
+    mock_instance.output.assert_called_once_with(
+        "pipe:1", map="0:v:0", f="image2pipe", vcodec="mjpeg", vframes=1
     )
-
-    if attached_pic_error is None:
-        ffmpeg_instance_2.output.assert_not_called()
-    else:
-        ffmpeg_instance_2.option.assert_called_once_with("y")
-        ffmpeg_instance_2.input.assert_called_once_with(video_path)
-        ffmpeg_instance_2.output.assert_called_once_with(
-            temp_path, codec="mjpeg", map="0:v:0", vframes=1
-        )
+    mock_instance.execute.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_extract_thumbnail_cleans_up_tempfile_when_ffmpeg_missing(tmp_path):
+async def test_extract_thumbnail_raises_when_ffmpeg_missing(tmp_path):
     video_path = tmp_path / "test.mp4"
     video_path.write_bytes(b"dummy_video_content")
 
-    created_temp_paths = []
     mock_instance = MagicMock()
-    mock_instance.option.return_value = mock_instance
     mock_instance.input.return_value = mock_instance
-
-    def mock_output(path, **kwargs):
-        created_temp_paths.append(Path(path))
-        return mock_instance
-
-    mock_instance.output.side_effect = mock_output
+    mock_instance.output.return_value = mock_instance
     mock_instance.execute = AsyncMock(side_effect=FileNotFoundError("ffmpeg not found"))
 
     with (
-        patch("tgup.video.FFmpeg", return_value=mock_instance),
+        patch("tgup.video.FFmpeg", return_value=mock_instance) as mock_ffmpeg_cls,
         pytest.raises(FileNotFoundError, match="ffmpeg not found"),
     ):
         await extract_thumbnail(video_path)
 
-    assert len(created_temp_paths) == 1
-    assert not created_temp_paths[0].exists()
+    mock_ffmpeg_cls.assert_called_once_with()
+    mock_instance.output.assert_called_once_with(
+        "pipe:1", map="0:v:0", f="image2pipe", vcodec="mjpeg", vframes=1
+    )
 
 
 @pytest.mark.asyncio
@@ -172,30 +127,20 @@ async def test_extract_thumbnail_logs_ffmpeg_error_details(tmp_path, caplog):
     video_path = tmp_path / "test.mp4"
     video_path.write_bytes(b"dummy_video_content")
 
-    mock_instance_1 = MagicMock()
-    mock_instance_1.option.return_value = mock_instance_1
-    mock_instance_1.input.return_value = mock_instance_1
-    mock_instance_1.output.return_value = mock_instance_1
-    mock_instance_1.execute = AsyncMock(
-        side_effect=FFmpegError("no pic", ["ffmpeg", "-map", "disp:attached_pic"])
-    )
-
-    mock_instance_2 = MagicMock()
-    mock_instance_2.option.return_value = mock_instance_2
-    mock_instance_2.input.return_value = mock_instance_2
-    mock_instance_2.output.return_value = mock_instance_2
-    mock_instance_2.execute = AsyncMock(
+    mock_instance = MagicMock()
+    mock_instance.input.return_value = mock_instance
+    mock_instance.output.return_value = mock_instance
+    mock_instance.execute = AsyncMock(
         side_effect=FFmpegError("corrupt video", ["ffmpeg", "-map", "0:v:0"])
     )
 
     with (
         caplog.at_level("DEBUG", logger="tgup.video"),
-        patch("tgup.video.FFmpeg", side_effect=[mock_instance_1, mock_instance_2]),
+        patch("tgup.video.FFmpeg", return_value=mock_instance) as mock_ffmpeg_cls,
     ):
         result = await extract_thumbnail(video_path)
 
     assert result is None
-    assert "FFMPEG error: no pic" in caplog.text
-    assert "Arguments to execute ffmpeg: ffmpeg -map disp:attached_pic" in caplog.text
+    mock_ffmpeg_cls.assert_called_once_with()
     assert "FFMPEG error: corrupt video" in caplog.text
     assert "Arguments to execute ffmpeg: ffmpeg -map 0:v:0" in caplog.text
