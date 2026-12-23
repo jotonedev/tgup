@@ -62,6 +62,133 @@ async def test_get_maximum_file_size(mock_client, is_bot, premium_attr, expected
     assert size == expected_size
 
 
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_caches_sequential_calls(mock_client):
+    class DummyUser:
+        premium = True
+
+    mock_client.is_bot.return_value = False
+    mock_client.get_me.return_value = DummyUser()
+
+    first = await mock_client.get_maximum_file_size()
+    second = await mock_client.get_maximum_file_size()
+    third = await mock_client.get_maximum_file_size()
+
+    assert first == second == third == 4 * 1024 * 1024 * 1024
+    mock_client.is_bot.assert_awaited_once()
+    mock_client.get_me.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_caches_bot_calls(mock_client):
+    mock_client.is_bot.return_value = True
+
+    first = await mock_client.get_maximum_file_size()
+    second = await mock_client.get_maximum_file_size()
+
+    assert first == second == 50 * 1024 * 1024
+    mock_client.is_bot.assert_awaited_once()
+    mock_client.get_me.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_caches_concurrent_calls(mock_client):
+    class DummyUser:
+        premium = False
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_get_me():
+        started.set()
+        await release.wait()
+        return DummyUser()
+
+    mock_client.is_bot.return_value = False
+    mock_client.get_me.side_effect = slow_get_me
+
+    tasks = [asyncio.create_task(mock_client.get_maximum_file_size()) for _ in range(5)]
+    await started.wait()
+    release.set()
+
+    results = await asyncio.gather(*tasks)
+
+    assert results == [2 * 1024 * 1024 * 1024] * 5
+    mock_client.is_bot.assert_awaited_once()
+    mock_client.get_me.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_cleared_on_successful_log_out(mock_client):
+    class StandardUser:
+        premium = False
+
+    class PremiumUser:
+        premium = True
+
+    mock_client.is_bot.return_value = False
+    mock_client.get_me.side_effect = [StandardUser(), PremiumUser()]
+
+    assert await mock_client.get_maximum_file_size() == 2 * 1024 * 1024 * 1024
+    assert mock_client.get_me.await_count == 1
+
+    with patch(
+        "tgup.telegram_upload_client.TelegramClient.log_out",
+        new_callable=AsyncMock,
+        return_value=False,
+    ) as mock_super_logout:
+        assert await mock_client.log_out() is False
+        mock_super_logout.assert_awaited_once()
+
+    # Failed logout must keep cached value
+    assert await mock_client.get_maximum_file_size() == 2 * 1024 * 1024 * 1024
+    assert mock_client.get_me.await_count == 1
+
+    with patch(
+        "tgup.telegram_upload_client.TelegramClient.log_out",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as mock_super_logout:
+        assert await mock_client.log_out() is True
+        mock_super_logout.assert_awaited_once()
+
+    # Successful logout clears cache so next call queries get_me again
+    assert await mock_client.get_maximum_file_size() == 4 * 1024 * 1024 * 1024
+    assert mock_client.get_me.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_does_not_cache_errors(mock_client):
+    class DummyUser:
+        premium = True
+
+    mock_client.is_bot.return_value = False
+    mock_client.get_me.side_effect = [RuntimeError("RPC failure"), DummyUser()]
+
+    with pytest.raises(RuntimeError, match="RPC failure"):
+        await mock_client.get_maximum_file_size()
+
+    assert mock_client._maximum_file_size is None
+    assert await mock_client.get_maximum_file_size() == 4 * 1024 * 1024 * 1024
+    assert await mock_client.get_maximum_file_size() == 4 * 1024 * 1024 * 1024
+    assert mock_client.get_me.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_maximum_file_size_does_not_cache_none_user(mock_client):
+    class DummyUser:
+        premium = True
+
+    mock_client.is_bot.return_value = False
+    mock_client.get_me.side_effect = [None, DummyUser()]
+
+    assert await mock_client.get_maximum_file_size() == 2 * 1024 * 1024 * 1024
+    assert mock_client._maximum_file_size is None
+    assert await mock_client.get_maximum_file_size() == 4 * 1024 * 1024 * 1024
+    assert await mock_client.get_maximum_file_size() == 4 * 1024 * 1024 * 1024
+    assert mock_client.get_me.await_count == 2
+
+
 @pytest.mark.parametrize(
     "initial_blocks,expected_final_blocks,should_decrease",
     [
