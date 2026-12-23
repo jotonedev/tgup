@@ -19,6 +19,7 @@ jobs:
 
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      UV_LOCKED: "1"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,15 +29,15 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-          version: "0.14.0"
+          version: "0.13.10"
           python-version: ${{ matrix.python-version }}
 
       - name: Lint with ruff
         id: lint
-        run: uv run ruff check -v
+        run: uv run --locked ruff check -v
 
       - name: Check formatting with ruff
         id: check
-        run: uv run ruff format --check
+        run: uv run --locked ruff format --check
 
       
