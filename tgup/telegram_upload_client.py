@@ -38,6 +38,8 @@ class TelegramUploadClient(TelegramClient):
 
     def __init__(self, *args, **kwargs):
         self.reconnecting_lock = asyncio.Lock()
+        self._maximum_file_size: int | None = None
+        self._maximum_file_size_lock = asyncio.Lock()
         self._max_parallel_upload_blocks = max(1, self.parallel_upload_blocks or 1)
         self.parallel_upload_blocks = self._max_parallel_upload_blocks
         self._upload_slot_condition = asyncio.Condition()
@@ -52,19 +54,43 @@ class TelegramUploadClient(TelegramClient):
         Returns:
             the number of bytes as integer.
         """
-        if await self.is_bot():
-            # 50 megabytes
-            return 50 * 1024 * 1024
-        else:
+        if self._maximum_file_size is not None:
+            return self._maximum_file_size
+
+        async with self._maximum_file_size_lock:
+            if self._maximum_file_size is not None:
+                return self._maximum_file_size
+
+            if await self.is_bot():
+                # 50 megabytes
+                self._maximum_file_size = 50 * 1024 * 1024
+                return self._maximum_file_size
+
             user = await self.get_me()
+            if user is None:
+                # 2 gigabytes
+                return 2 * 1024 * 1024 * 1024
+
             is_premium = getattr(user, "premium", False)
 
             if is_premium:
                 # 4 gigabytes
-                return 4 * 1024 * 1024 * 1024
+                self._maximum_file_size = 4 * 1024 * 1024 * 1024
             else:
                 # 2 gigabytes
-                return 2 * 1024 * 1024 * 1024
+                self._maximum_file_size = 2 * 1024 * 1024 * 1024
+
+            return self._maximum_file_size
+
+    async def log_out(self) -> bool:
+        """
+        Logs out Telegram and clears cached account state when successful.
+        """
+        logged_out = await super().log_out()
+        if logged_out:
+            async with self._maximum_file_size_lock:
+                self._maximum_file_size = None
+        return logged_out
 
     async def upload_file(
         self: "TelegramClient",
