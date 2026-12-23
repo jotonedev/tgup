@@ -362,7 +362,7 @@ class TelegramUploadClient(TelegramClient):
             await self._record_upload_success()
             self._log[__name__].debug("Uploaded %d/%d", part_index + 1, part_count)
             if progress_callback:
-                await asyncio.to_thread(progress_callback, pos, file_size)
+                await helpers._maybe_await(progress_callback(pos, file_size))
         else:
             raise RuntimeError(f"Failed to upload file part {part_index}.")
 
