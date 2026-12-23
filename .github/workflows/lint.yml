@@ -16,6 +16,7 @@ jobs:
 
     env:
       UV_PYTHON: "3.13"
+      UV_LOCKED: "1"
 
     steps:
       - uses: actions/checkout@v7
@@ -25,15 +26,15 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-          version: "latest"
+          version: "0.13.10"
           python-version: "3.13"
 
       - name: Lint with ruff
         id: lint
-        run: uv run ruff check -v
+        run: uv run --locked ruff check -v
 
       - name: Check formatting with ruff
         id: check
-        run: uv run ruff format --check
+        run: uv run --locked ruff format --check
 
       
