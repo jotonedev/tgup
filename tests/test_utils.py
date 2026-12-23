@@ -91,6 +91,107 @@ def test_list_files_not_found(tmp_path):
         list_files(non_existent)
 
 
+@pytest.mark.parametrize("recursively", [False, True])
+def test_list_files_skips_file_symlinks_escaping_root(tmp_path, caplog, recursively):
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("secret")
+
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    normal_file = upload_dir / "normal.txt"
+    normal_file.write_text("normal")
+
+    top_link = upload_dir / "top_link.txt"
+    top_link.symlink_to(outside_file)
+
+    subdir = upload_dir / "sub"
+    subdir.mkdir()
+    nested_normal = subdir / "nested_normal.txt"
+    nested_normal.write_text("nested")
+    nested_link = subdir / "nested_link.txt"
+    nested_link.symlink_to(outside_file)
+
+    with caplog.at_level(logging.WARNING, logger="tgup.utils"):
+        files = list_files(upload_dir, recursively=recursively)
+
+    expected = {normal_file.resolve()}
+    if recursively:
+        expected.add(nested_normal.resolve())
+
+    assert files == expected
+    assert outside_file.resolve() not in files
+    assert top_link.name in caplog.text
+    if recursively:
+        assert nested_link.name in caplog.text
+
+
+@pytest.mark.parametrize("recursively", [False, True])
+def test_list_files_skips_symlinked_subdirectory(tmp_path, caplog, recursively):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("secret")
+
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    normal_file = upload_dir / "normal.txt"
+    normal_file.write_text("normal")
+
+    dir_link = upload_dir / "linked_dir"
+    dir_link.symlink_to(outside_dir, target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING, logger="tgup.utils"):
+        files = list_files(upload_dir, recursively=recursively)
+
+    assert files == {normal_file.resolve()}
+    assert outside_file.resolve() not in files
+    assert dir_link.name in caplog.text
+
+
+@pytest.mark.parametrize("recursively", [False, True])
+def test_list_files_skips_internal_and_broken_symlinks(tmp_path, caplog, recursively):
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    normal_file = upload_dir / "normal.txt"
+    normal_file.write_text("normal")
+
+    internal_link = upload_dir / "internal_link.txt"
+    internal_link.symlink_to(normal_file)
+
+    broken_link = upload_dir / "broken_link.txt"
+    broken_link.symlink_to(upload_dir / "does_not_exist.txt")
+
+    with caplog.at_level(logging.WARNING, logger="tgup.utils"):
+        files = list_files(upload_dir, recursively=recursively)
+
+    assert files == {normal_file.resolve()}
+    assert internal_link.name in caplog.text
+    assert broken_link.name in caplog.text
+
+
+@pytest.mark.parametrize("recursively", [False, True])
+def test_list_files_enforces_root_containment_defense_in_depth(tmp_path, caplog, recursively):
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("outside")
+
+    upload_dir = tmp_path / "upload"
+    upload_dir.mkdir()
+    normal_file = upload_dir / "normal.txt"
+    normal_file.write_text("normal")
+    escaping_link = upload_dir / "escape.txt"
+    escaping_link.symlink_to(outside_file)
+
+    with (
+        patch.object(Path, "is_symlink", return_value=False),
+        caplog.at_level(logging.WARNING, logger="tgup.utils"),
+    ):
+        files = list_files(upload_dir, recursively=recursively)
+
+    assert files == {normal_file.resolve()}
+    assert outside_file.resolve() not in files
+    assert escaping_link.name in caplog.text
+
+
 @pytest.mark.parametrize(
     "log_level",
     [
