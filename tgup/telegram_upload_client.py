@@ -13,7 +13,7 @@ import hashlib
 import logging
 import os
 from os import cpu_count
-from typing import Final, Optional
+from typing import Final
 
 from telethon import TelegramClient, custom, helpers, hints, utils
 from telethon.crypto import AES
@@ -71,7 +71,7 @@ class TelegramUploadClient(TelegramClient):
         use_cache: type | None = None,
         key: bytes | None = None,
         iv: bytes | None = None,
-        progress_callback: Optional["hints.ProgressCallback"] = None,
+        progress_callback: hints.ProgressCallback | None = None,
     ) -> "types.TypeInputFile":
         """
         Uploads a file to Telegram's servers, without sending it.
@@ -283,7 +283,7 @@ class TelegramUploadClient(TelegramClient):
         part_count: int,
         pos: int,
         file_size: int,
-        progress_callback: Optional["hints.ProgressCallback"] = None,
+        progress_callback: hints.ProgressCallback | None = None,
         retry: int = 0,
     ) -> None:
         """
