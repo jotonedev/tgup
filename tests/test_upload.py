@@ -6,6 +6,22 @@ import pytest
 from tgup.upload import main, run, upload_file
 
 
+@pytest.fixture
+def mock_tgup_client():
+    client_instance = MagicMock()
+    client_instance.login_interactive = AsyncMock()
+    client_instance.get_input_entity = AsyncMock(return_value="resolved_entity")
+    client_instance.send_file = AsyncMock()
+    with patch("tgup.upload.TgupClient", return_value=client_instance):
+        yield client_instance
+
+
+@pytest.fixture
+def mock_upload_file():
+    with patch("tgup.upload.upload_file", new_callable=AsyncMock) as mock:
+        yield mock
+
+
 @pytest.mark.parametrize(
     "file_name,is_video,is_mp4,no_thumbnail,thumb_input,extract_return,extract_raises,expected_thumb,expected_streaming",
     [
@@ -148,36 +164,29 @@ async def test_upload_file_desc_truncation(tmp_path, filename, expected_desc):
 )
 @pytest.mark.parametrize("recursively", [False, True])
 @pytest.mark.asyncio
-async def test_run_success(tmp_path, to_arg, expected_entity, recursively):
+async def test_run_success(
+    tmp_path, mock_tgup_client, mock_upload_file, to_arg, expected_entity, recursively
+):
     f1 = tmp_path / "file1.txt"
     f1.write_text("hello")
 
-    with (
-        patch("tgup.upload.TgupClient") as mock_client_cls,
-        patch("tgup.upload.upload_file", new_callable=AsyncMock) as mock_upload_file,
-    ):
-        client_instance = MagicMock()
-        client_instance.login_interactive = AsyncMock()
-        client_instance.get_input_entity = AsyncMock(return_value="resolved_entity")
-        mock_client_cls.return_value = client_instance
+    await run(
+        nodes=[tmp_path],
+        recursively=recursively,
+        no_thumbnail=False,
+        thumbnail_file=None,
+        to=to_arg,
+    )
 
-        await run(
-            nodes=[tmp_path],
-            recursively=recursively,
-            no_thumbnail=False,
-            thumbnail_file=None,
-            to=to_arg,
-        )
-
-        client_instance.login_interactive.assert_called_once()
-        client_instance.get_input_entity.assert_called_once_with(expected_entity)
-        mock_upload_file.assert_called_once_with(
-            f1.resolve(),
-            client_instance,
-            "resolved_entity",
-            thumbnail=None,
-            no_thumbnail=False,
-        )
+    mock_tgup_client.login_interactive.assert_called_once()
+    mock_tgup_client.get_input_entity.assert_called_once_with(expected_entity)
+    mock_upload_file.assert_called_once_with(
+        f1.resolve(),
+        mock_tgup_client,
+        "resolved_entity",
+        thumbnail=None,
+        no_thumbnail=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -189,7 +198,9 @@ async def test_run_success(tmp_path, to_arg, expected_entity, recursively):
     ],
 )
 @pytest.mark.asyncio
-async def test_run_thumbnail_handling(tmp_path, no_thumbnail, thumb_path_exists, expected_thumb):
+async def test_run_thumbnail_handling(
+    tmp_path, mock_tgup_client, mock_upload_file, no_thumbnail, thumb_path_exists, expected_thumb
+):
     f1 = tmp_path / "file.mp4"
     f1.write_text("content")
 
@@ -199,83 +210,60 @@ async def test_run_thumbnail_handling(tmp_path, no_thumbnail, thumb_path_exists,
     else:
         thumb_file = None
 
-    with (
-        patch("tgup.upload.TgupClient") as mock_client_cls,
-        patch("tgup.upload.upload_file", new_callable=AsyncMock) as mock_upload_file,
-    ):
-        client_instance = MagicMock()
-        client_instance.login_interactive = AsyncMock()
-        client_instance.get_input_entity = AsyncMock(return_value="chat_entity")
-        mock_client_cls.return_value = client_instance
+    mock_tgup_client.get_input_entity.return_value = "chat_entity"
 
-        await run(
-            nodes=[f1],
-            recursively=False,
-            no_thumbnail=no_thumbnail,
-            thumbnail_file=thumb_file,
-            to="me",
-        )
+    await run(
+        nodes=[f1],
+        recursively=False,
+        no_thumbnail=no_thumbnail,
+        thumbnail_file=thumb_file,
+        to="me",
+    )
 
-        mock_upload_file.assert_called_once_with(
-            f1.resolve(),
-            client_instance,
-            "chat_entity",
-            thumbnail=expected_thumb,
-            no_thumbnail=no_thumbnail,
-        )
+    mock_upload_file.assert_called_once_with(
+        f1.resolve(),
+        mock_tgup_client,
+        "chat_entity",
+        thumbnail=expected_thumb,
+        no_thumbnail=no_thumbnail,
+    )
 
 
 @pytest.mark.asyncio
-async def test_run_unknown_entity():
-    with (
-        patch("tgup.upload.TgupClient") as mock_client_cls,
-        patch("tgup.upload.upload_file", new_callable=AsyncMock) as mock_upload_file,
-    ):
-        client_instance = MagicMock()
-        client_instance.login_interactive = AsyncMock()
-        client_instance.get_input_entity = AsyncMock(side_effect=ValueError("Unknown entity"))
-        mock_client_cls.return_value = client_instance
+async def test_run_unknown_entity(mock_tgup_client, mock_upload_file):
+    mock_tgup_client.get_input_entity.side_effect = ValueError("Unknown entity")
 
-        await run(
-            nodes=[Path("some_file.txt")],
-            recursively=False,
-            no_thumbnail=False,
-            thumbnail_file=None,
-            to="non_existent",
-        )
+    await run(
+        nodes=[Path("some_file.txt")],
+        recursively=False,
+        no_thumbnail=False,
+        thumbnail_file=None,
+        to="non_existent",
+    )
 
-        client_instance.get_input_entity.assert_called_once_with("non_existent")
-        mock_upload_file.assert_not_called()
+    mock_tgup_client.get_input_entity.assert_called_once_with("non_existent")
+    mock_upload_file.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_run_upload_file_value_error(tmp_path):
+async def test_run_upload_file_value_error(tmp_path, mock_tgup_client, mock_upload_file):
     f1 = tmp_path / "f1.txt"
     f2 = tmp_path / "f2.txt"
     f1.write_text("1")
     f2.write_text("2")
 
-    with (
-        patch("tgup.upload.TgupClient") as mock_client_cls,
-        patch("tgup.upload.upload_file", new_callable=AsyncMock) as mock_upload_file,
-    ):
-        client_instance = MagicMock()
-        client_instance.login_interactive = AsyncMock()
-        client_instance.get_input_entity = AsyncMock(return_value="resolved_chat")
-        mock_client_cls.return_value = client_instance
+    # First upload fails with ValueError, second succeeds
+    mock_upload_file.side_effect = [ValueError("Upload error"), None]
 
-        # First upload fails with ValueError, second succeeds
-        mock_upload_file.side_effect = [ValueError("Upload error"), None]
+    await run(
+        nodes=[tmp_path],
+        recursively=False,
+        no_thumbnail=False,
+        thumbnail_file=None,
+        to="me",
+    )
 
-        await run(
-            nodes=[tmp_path],
-            recursively=False,
-            no_thumbnail=False,
-            thumbnail_file=None,
-            to="me",
-        )
-
-        assert mock_upload_file.call_count == 2
+    assert mock_upload_file.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -366,7 +354,7 @@ def test_main_keyboard_interrupt():
 
 
 @pytest.mark.parametrize("recursively", [False, True])
-def test_main_skips_symlinks_escaping_root(tmp_path, recursively):
+def test_main_skips_symlinks_escaping_root(tmp_path, mock_tgup_client, recursively):
     outside_canary = tmp_path / "outside_canary.txt"
     outside_canary.write_text("INERT_CANARY_MARKER\n", encoding="utf-8")
 
@@ -384,19 +372,13 @@ def test_main_skips_symlinks_escaping_root(tmp_path, recursively):
     if recursively:
         cli_args.append("--recursively")
 
-    client_instance = MagicMock()
-    client_instance.login_interactive = AsyncMock()
-    client_instance.get_input_entity = AsyncMock(return_value="resolved_recipient")
-    client_instance.send_file = AsyncMock()
-
     with (
         patch("sys.argv", cli_args),
-        patch("tgup.upload.TgupClient", return_value=client_instance),
         patch("tgup.upload.DownloadProgressBar") as mock_pg_cls,
     ):
         mock_pg_cls.return_value = MagicMock()
         main()
 
-    sent_paths = [call.args[1] for call in client_instance.send_file.call_args_list]
+    sent_paths = [call.args[1] for call in mock_tgup_client.send_file.call_args_list]
     assert sent_paths == [str(normal_file.resolve())]
     assert str(outside_canary.resolve()) not in sent_paths
