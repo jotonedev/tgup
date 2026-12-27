@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -33,6 +34,20 @@ async def mock_client():
         client.client_call_mock = client._call  # Reference to check calls
 
         return client
+
+
+@contextmanager
+def _patch_file_stream(file_size, name="dummy.txt", read_side_effect=None):
+    with patch("telethon.helpers._FileStream") as mock_stream_cls:
+        mock_stream = MagicMock()
+        mock_stream.file_size = file_size
+        mock_stream.name = name
+        mock_stream.read = AsyncMock(
+            side_effect=(lambda size: b"0" * size) if read_side_effect is None else read_side_effect
+        )
+        mock_stream_cls.return_value.__aenter__ = AsyncMock(return_value=mock_stream)
+        mock_stream_cls.return_value.__aexit__ = AsyncMock(return_value=None)
+        yield mock_stream
 
 
 @pytest.mark.parametrize(
@@ -239,29 +254,15 @@ async def test_upload_file_already_uploaded(mock_client):
 )
 @pytest.mark.asyncio
 async def test_upload_file_invalid_part_size(mock_client, part_size_kb, error_match):
-    with patch("telethon.helpers._FileStream") as MockStream:
-        mock_stream_context = MagicMock()
-        mock_stream_context.file_size = 1000
-        mock_stream_context.name = "dummy.txt"
-        MockStream.return_value.__aenter__ = AsyncMock(return_value=mock_stream_context)
-        MockStream.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with pytest.raises(ValueError, match=error_match):
-            await mock_client.upload_file("dummy.txt", part_size_kb=part_size_kb)
+    with _patch_file_stream(1000), pytest.raises(ValueError, match=error_match):
+        await mock_client.upload_file("dummy.txt", part_size_kb=part_size_kb)
 
 
 @pytest.mark.asyncio
 async def test_upload_file_too_big(mock_client):
     mock_client.get_maximum_file_size = AsyncMock(return_value=10 * 1024 * 1024)
-    with patch("telethon.helpers._FileStream") as MockStream:
-        mock_stream_context = MagicMock()
-        mock_stream_context.file_size = 20 * 1024 * 1024  # 20MB
-        mock_stream_context.name = "dummy.txt"
-        MockStream.return_value.__aenter__ = AsyncMock(return_value=mock_stream_context)
-        MockStream.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with pytest.raises(ValueError, match="File too big"):
-            await mock_client.upload_file("dummy.txt", part_size_kb=512)
+    with _patch_file_stream(20 * 1024 * 1024), pytest.raises(ValueError, match="File too big"):
+        await mock_client.upload_file("dummy.txt", part_size_kb=512)
 
 
 @pytest.mark.parametrize(
@@ -280,16 +281,7 @@ async def test_upload_file_success_modes(
     mock_client.get_maximum_file_size = AsyncMock(return_value=50 * 1024 * 1024)
     mock_client._send_file_part = AsyncMock()
 
-    with patch("telethon.helpers._FileStream") as MockStream:
-        mock_stream_context = MagicMock()
-        mock_stream_context.file_size = file_size
-        mock_stream_context.name = "sample.txt"
-        # read chunks of 512KB
-        mock_stream_context.read = AsyncMock(side_effect=lambda size: b"0" * size)
-
-        MockStream.return_value.__aenter__ = AsyncMock(return_value=mock_stream_context)
-        MockStream.return_value.__aexit__ = AsyncMock(return_value=None)
-
+    with _patch_file_stream(file_size, name="sample.txt"):
         result = await mock_client.upload_file(
             "sample.txt",
             part_size_kb=512,
@@ -640,14 +632,7 @@ async def test_upload_file_recovers_full_concurrency_after_outage(mock_client):
     mock_client.client_call_mock.side_effect = delayed_call
 
     file_size = 8 * 512 * 1024  # 8 parts
-    with patch("telethon.helpers._FileStream") as MockStream:
-        mock_stream = MagicMock()
-        mock_stream.file_size = file_size
-        mock_stream.name = "sample.bin"
-        mock_stream.read = AsyncMock(side_effect=lambda size: b"0" * size)
-        MockStream.return_value.__aenter__ = AsyncMock(return_value=mock_stream)
-        MockStream.return_value.__aexit__ = AsyncMock(return_value=None)
-
+    with _patch_file_stream(file_size, name="sample.bin"):
         await mock_client.upload_file("sample.bin", part_size_kb=512)
 
     assert mock_client.parallel_upload_blocks == 4
